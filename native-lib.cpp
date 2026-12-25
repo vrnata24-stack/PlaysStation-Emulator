@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdarg>
 #include <cstring>
+#include <cmath>
 #include <string>
 #include <unordered_map>
 #include <mutex>
@@ -96,6 +97,7 @@ typedef int16_t (*retro_input_state_t)(unsigned port, unsigned device, unsigned 
 // --- Globalni stav emulace ---
 static void *g_core_handle = nullptr;
 static bool g_game_loaded = false;
+static bool g_hw_context_initialized = false;
 
 static void (*p_retro_init)(void) = nullptr;
 static void (*p_retro_deinit)(void) = nullptr;
@@ -110,6 +112,7 @@ static std::string g_save_dir;
 static std::unordered_map<std::string, std::string> g_variables;
 static bool g_vars_dirty = false;
 static bool g_widescreen = false;
+static float g_core_aspect = 4.0f / 3.0f;
 
 static enum retro_pixel_format g_pixel_format = RETRO_PIXEL_FORMAT_RGB565;
 static bool g_use_hw_render = false;
@@ -118,9 +121,10 @@ static struct retro_hw_render_callback g_hw_render = {};
 // OpenGL ES 3.0 objekty
 static int g_screen_w = 1280, g_screen_h = 720;
 static GLuint g_hw_fbo = 0, g_hw_tex = 0, g_hw_rbo = 0;
-static unsigned g_fbo_w = 2560, g_fbo_h = 1920;
+static unsigned g_fbo_w = 0, g_fbo_h = 0;
 static GLuint g_sw_tex = 0;
 static GLuint g_blit_prog = 0, g_blit_vao = 0, g_blit_vbo = 0;
+static bool g_pipeline_ready = false;
 
 static GLuint g_active_tex = 0;
 static float g_uv_x = 1.0f, g_uv_y = 1.0f;
@@ -132,7 +136,7 @@ static int64_t g_last_ns = 0;
 static double g_accum_sec = 0.0;
 static AAudioStream *g_audio_stream = nullptr;
 
-// Vstupy z DualShock 4
+// Vstupy
 static std::mutex g_input_mutex;
 static int16_t g_buttons[16] = {0};
 static int16_t g_analog[2][2] = {{0, 0}, {0, 0}};
@@ -160,31 +164,69 @@ static retro_proc_address_t hw_get_proc_address(const char *sym) {
 }
 
 static void ensure_hw_fbo(unsigned req_w, unsigned req_h) {
+    if (req_w == 0 || req_h == 0) return;
+    // Bezpecny strop pro mobilni GPU
+    if (req_w > 4096) req_w = 4096;
+    if (req_h > 4096) req_h = 4096;
+
     if (g_hw_fbo != 0 && req_w <= g_fbo_w && req_h <= g_fbo_h) return;
-    if (req_w > g_fbo_w) g_fbo_w = req_w;
-    if (req_h > g_fbo_h) g_fbo_h = req_h;
+    unsigned new_w = (req_w > g_fbo_w) ? req_w : g_fbo_w;
+    unsigned new_h = (req_h > g_fbo_h) ? req_h : g_fbo_h;
 
     if (!g_hw_fbo) glGenFramebuffers(1, &g_hw_fbo);
     if (!g_hw_tex) glGenTextures(1, &g_hw_tex);
     if (!g_hw_rbo) glGenRenderbuffers(1, &g_hw_rbo);
 
+    GLint prev_fbo = 0, prev_tex = 0, prev_rbo = 0;
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prev_fbo);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex);
+    glGetIntegerv(GL_RENDERBUFFER_BINDING, &prev_rbo);
+
     glBindTexture(GL_TEXTURE_2D, g_hw_tex);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, g_fbo_w, g_fbo_h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)new_w, (GLsizei)new_h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 
     glBindRenderbuffer(GL_RENDERBUFFER, g_hw_rbo);
-    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, g_fbo_w, g_fbo_h);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, (GLsizei)new_w, (GLsizei)new_h);
 
     glBindFramebuffer(GL_FRAMEBUFFER, g_hw_fbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_hw_tex, 0);
     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, g_hw_rbo);
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+
+    GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    if (status == GL_FRAMEBUFFER_COMPLETE) {
+        g_fbo_w = new_w;
+        g_fbo_h = new_h;
+    } else {
+        LOGE("HW FBO nekompletni: 0x%x", status);
+    }
+
+    glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prev_fbo);
+    glBindTexture(GL_TEXTURE_2D, (GLuint)prev_tex);
+    glBindRenderbuffer(GL_RENDERBUFFER, (GLuint)prev_rbo);
+}
+
+static void destroy_gl_objects() {
+    if (g_hw_fbo) { glDeleteFramebuffers(1, &g_hw_fbo); g_hw_fbo = 0; }
+    if (g_hw_tex) { glDeleteTextures(1, &g_hw_tex); g_hw_tex = 0; }
+    if (g_hw_rbo) { glDeleteRenderbuffers(1, &g_hw_rbo); g_hw_rbo = 0; }
+    if (g_sw_tex) { glDeleteTextures(1, &g_sw_tex); g_sw_tex = 0; }
+    if (g_blit_vbo) { glDeleteBuffers(1, &g_blit_vbo); g_blit_vbo = 0; }
+    if (g_blit_vao) { glDeleteVertexArrays(1, &g_blit_vao); g_blit_vao = 0; }
+    if (g_blit_prog) { glDeleteProgram(g_blit_prog); g_blit_prog = 0; }
+    g_fbo_w = 0;
+    g_fbo_h = 0;
+    g_active_tex = 0;
+    g_pipeline_ready = false;
+    g_hw_context_initialized = false;
 }
 
 static void init_blit_pipeline() {
+    if (g_pipeline_ready) return;
+
     const char *vs_src =
         "#version 300 es\n"
         "layout(location = 0) in vec2 aPos;\n"
@@ -210,10 +252,17 @@ static void init_blit_pipeline() {
         "    fragColor = (uSwapRB == 1) ? vec4(c.b, c.g, c.r, 1.0) : vec4(c.rgb, 1.0);\n"
         "}\n";
 
-    auto compile = [](GLenum type, const char *src) {
+    auto compile = [](GLenum type, const char *src) -> GLuint {
         GLuint s = glCreateShader(type);
         glShaderSource(s, 1, &src, nullptr);
         glCompileShader(s);
+        GLint ok = 0;
+        glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+        if (!ok) {
+            char buf[512];
+            glGetShaderInfoLog(s, sizeof(buf), nullptr, buf);
+            LOGE("Shader compile error: %s", buf);
+        }
         return s;
     };
 
@@ -250,6 +299,8 @@ static void init_blit_pipeline() {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+
+    g_pipeline_ready = true;
 }
 
 static bool cb_environment(unsigned cmd, void *data) {
@@ -313,22 +364,26 @@ static void cb_video_refresh(const void *data, unsigned width, unsigned height, 
 
     if (data == RETRO_HW_FRAME_BUFFER_VALID) {
         ensure_hw_fbo(width, height);
-        g_active_tex = g_hw_tex;
-        g_uv_x = (float)width / (float)g_fbo_w;
-        g_uv_y = (float)height / (float)g_fbo_h;
-        g_flip_y = g_hw_render.bottom_left_origin ? 1 : 0;
-        g_swap_rb = 0;
+        if (g_hw_fbo != 0 && g_fbo_w > 0 && g_fbo_h > 0) {
+            g_active_tex = g_hw_tex;
+            g_uv_x = (float)width / (float)g_fbo_w;
+            if (g_uv_x > 1.0f) g_uv_x = 1.0f;
+            g_uv_y = (float)height / (float)g_fbo_h;
+            if (g_uv_y > 1.0f) g_uv_y = 1.0f;
+            g_flip_y = g_hw_render.bottom_left_origin ? 1 : 0;
+            g_swap_rb = 0;
+        }
     } else {
         glBindTexture(GL_TEXTURE_2D, g_sw_tex);
         if (g_pixel_format == RETRO_PIXEL_FORMAT_XRGB8888) {
             glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
             glPixelStorei(GL_UNPACK_ROW_LENGTH, (GLint)(pitch / 4));
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, data);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (GLsizei)width, (GLsizei)height, 0, GL_RGBA, GL_UNSIGNED_BYTE, data);
             g_swap_rb = 1;
         } else {
             glPixelStorei(GL_UNPACK_ALIGNMENT, 2);
             glPixelStorei(GL_UNPACK_ROW_LENGTH, (GLint)(pitch / 2));
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB565, width, height, 0, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, data);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB565, (GLsizei)width, (GLsizei)height, 0, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, data);
             g_swap_rb = 0;
         }
         glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
@@ -374,6 +429,11 @@ static int16_t cb_input_state(unsigned port, unsigned device, unsigned index, un
 }
 
 static void start_audio(int32_t sample_rate) {
+    if (g_audio_stream) {
+        AAudioStream_requestStop(g_audio_stream);
+        AAudioStream_close(g_audio_stream);
+        g_audio_stream = nullptr;
+    }
     AAudioStreamBuilder *builder = nullptr;
     if (AAudio_createStreamBuilder(&builder) != AAUDIO_OK) return;
     AAudioStreamBuilder_setFormat(builder, AAUDIO_FORMAT_PCM_I16);
@@ -395,21 +455,31 @@ static void draw_current_frame() {
     glDisable(GL_CULL_FACE);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
 
-    glViewport(0, 0, g_screen_w, g_screen_h);
-    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    int sw = (g_screen_w > 0) ? g_screen_w : 1280;
+    int sh = (g_screen_h > 0) ? g_screen_h : 720;
+
+    glViewport(0, 0, sw, sh);
+    glClearColor(0.03f, 0.04f, 0.06f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT);
 
     if (!g_active_tex || !g_blit_prog) return;
 
-    float target_aspect = g_widescreen ? (16.0f / 9.0f) : (4.0f / 3.0f);
-    float screen_aspect = (float)g_screen_w / (float)g_screen_h;
-    int vp_w = g_screen_w, vp_h = g_screen_h;
+    float target_aspect = g_widescreen ? (16.0f / 9.0f) : g_core_aspect;
+    if (target_aspect <= 0.1f) target_aspect = 4.0f / 3.0f;
+
+    float screen_aspect = (float)sw / (float)sh;
+    int vp_w = sw;
+    int vp_h = sh;
     if (screen_aspect > target_aspect) {
-        vp_w = (int)(g_screen_h * target_aspect);
+        vp_w = (int)std::round((float)sh * target_aspect);
     } else {
-        vp_h = (int)(g_screen_w / target_aspect);
+        vp_h = (int)std::round((float)sw / target_aspect);
     }
-    glViewport((g_screen_w - vp_w) / 2, (g_screen_h - vp_h) / 2, vp_w, vp_h);
+    if (vp_w > sw) vp_w = sw;
+    if (vp_h > sh) vp_h = sh;
+    int vp_x = (sw - vp_w) / 2;
+    int vp_y = (sh - vp_h) / 2;
+    glViewport(vp_x, vp_y, vp_w, vp_h);
 
     glUseProgram(g_blit_prog);
     glUniform2f(glGetUniformLocation(g_blit_prog, "uUvScale"), g_uv_x, g_uv_y);
@@ -445,8 +515,8 @@ Java_com_example_ps1hd_NativeEmulator_startGame(
     g_widescreen = widescreen;
     g_use_hw_render = false;
     g_active_tex = 0;
+    g_core_aspect = 4.0f / 3.0f;
 
-    // Nastaveni vylepseni grafiky a ovladace pro SwanStation
     g_variables.clear();
     g_variables["swanstation_GPU_Renderer"] = "OpenGL";
     g_variables["swanstation_GPU_ResolutionScale"] = std::to_string(resScale);
@@ -460,7 +530,7 @@ Java_com_example_ps1hd_NativeEmulator_startGame(
     g_vars_dirty = true;
 
     init_blit_pipeline();
-    ensure_hw_fbo(2560, 1920);
+    ensure_hw_fbo(1280, 960);
 
     g_core_handle = dlopen(corePath, RTLD_NOW);
     if (!g_core_handle) {
@@ -507,17 +577,21 @@ Java_com_example_ps1hd_NativeEmulator_startGame(
         struct retro_system_av_info av = {};
         p_retro_get_system_av_info(&av);
         g_target_fps = (av.timing.fps > 10.0) ? av.timing.fps : 59.94;
+        if (av.geometry.aspect_ratio > 0.2f) {
+            g_core_aspect = av.geometry.aspect_ratio;
+        }
         start_audio((int32_t)av.timing.sample_rate);
 
         if (g_use_hw_render && g_hw_render.context_reset) {
             glBindFramebuffer(GL_FRAMEBUFFER, g_hw_fbo);
             g_hw_render.context_reset();
             glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            g_hw_context_initialized = true;
         }
         g_last_ns = now_ns();
         g_accum_sec = 0.0;
     } else {
-        LOGE("Nepodarilo se nacist PS1 hru (zkontrolujte BIOS a format souboru).");
+        LOGE("Nepodarilo se nacist PS1 hru.");
         p_retro_deinit();
         dlclose(g_core_handle);
         g_core_handle = nullptr;
@@ -532,13 +606,19 @@ Java_com_example_ps1hd_NativeEmulator_startGame(
 
 JNIEXPORT void JNICALL
 Java_com_example_ps1hd_NativeEmulator_onSurfaceChangedNative(JNIEnv *, jobject, jint w, jint h) {
-    g_screen_w = w;
-    g_screen_h = h;
+    g_screen_w = (w > 0) ? w : 1280;
+    g_screen_h = (h > 0) ? h : 720;
+    glViewport(0, 0, g_screen_w, g_screen_h);
 }
 
 JNIEXPORT void JNICALL
 Java_com_example_ps1hd_NativeEmulator_stepFrame(JNIEnv *, jobject) {
-    if (!g_game_loaded || !p_retro_run) return;
+    if (!g_game_loaded || !p_retro_run) {
+        glViewport(0, 0, g_screen_w, g_screen_h);
+        glClearColor(0.03f, 0.04f, 0.06f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        return;
+    }
 
     int64_t cur = now_ns();
     double dt = (cur - g_last_ns) / 1e9;
@@ -564,8 +644,9 @@ Java_com_example_ps1hd_NativeEmulator_stopGame(JNIEnv *, jobject) {
         g_audio_stream = nullptr;
     }
     if (g_game_loaded) {
-        if (g_use_hw_render && g_hw_render.context_destroy) {
+        if (g_use_hw_render && g_hw_context_initialized && g_hw_render.context_destroy) {
             g_hw_render.context_destroy();
+            g_hw_context_initialized = false;
         }
         if (p_retro_unload_game) p_retro_unload_game();
         g_game_loaded = false;
@@ -575,6 +656,7 @@ Java_com_example_ps1hd_NativeEmulator_stopGame(JNIEnv *, jobject) {
         dlclose(g_core_handle);
         g_core_handle = nullptr;
     }
+    destroy_gl_objects();
 }
 
 JNIEXPORT void JNICALL

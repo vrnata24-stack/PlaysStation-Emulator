@@ -8,6 +8,7 @@ import android.graphics.Path
 import android.graphics.RectF
 import android.net.Uri
 import android.opengl.GLSurfaceView
+import android.os.Build
 import android.os.Bundle
 import android.provider.OpenableColumns
 import android.view.Gravity
@@ -20,6 +21,7 @@ import android.view.WindowManager
 import android.widget.*
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -30,6 +32,7 @@ import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
 import kotlin.math.abs
 import kotlin.math.hypot
+import kotlin.math.max
 import kotlin.math.min
 
 object NativeEmulator {
@@ -56,7 +59,15 @@ class MainActivity : AppCompatActivity() {
     private lateinit var menuLayout: ScrollView
     private lateinit var statusText: TextView
     private var glView: GLSurfaceView? = null
+    private var touchOverlay: TouchGamepadOverlay? = null
     private var isPlaying = false
+    private var currentGamePath: String? = null
+
+    // Bezpecne okraje displeje (vyrezy pro kameru, zaoblene rohy, gesta)
+    private var safeLeft = 0f
+    private var safeTop = 0f
+    private var safeRight = 0f
+    private var safeBottom = 0f
 
     // Volby vylepseni grafiky a ovladani
     private var resolutionScale = 3 // 3x = 720p HD
@@ -94,12 +105,51 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            window.attributes.layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        }
+
         sysDir = File(filesDir, "system").apply { mkdirs() }
         saveDir = File(filesDir, "saves").apply { mkdirs() }
         romDir = File(getExternalFilesDir(null) ?: filesDir, "roms").apply { mkdirs() }
 
+        loadPrefs()
         buildMenuUi()
         updateBiosStatus()
+
+        ViewCompat.setOnApplyWindowInsetsListener(window.decorView) { _, insets ->
+            val cutout = insets.getInsets(WindowInsetsCompat.Type.displayCutout())
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            val minPad = (14f * resources.displayMetrics.density)
+            safeLeft = max(cutout.left, bars.left).toFloat() + minPad
+            safeTop = max(cutout.top, bars.top).toFloat() + minPad
+            safeRight = max(cutout.right, bars.right).toFloat() + minPad
+            safeBottom = max(cutout.bottom, bars.bottom).toFloat() + minPad
+            touchOverlay?.setSafeInsets(safeLeft, safeTop, safeRight, safeBottom)
+            insets
+        }
+    }
+
+    private fun loadPrefs() {
+        val prefs = getSharedPreferences("ps1hd_prefs", Context.MODE_PRIVATE)
+        resolutionScale = prefs.getInt("res", 3).coerceIn(1, 5)
+        enablePgxp = prefs.getBoolean("pgxp", true)
+        enableSmoothTex = prefs.getBoolean("smooth", true)
+        enableWidescreen = prefs.getBoolean("widescreen", false)
+        enableAnalogPad = prefs.getBoolean("analog", true)
+        showTouchControls = prefs.getBoolean("touch", true)
+    }
+
+    private fun savePrefs() {
+        getSharedPreferences("ps1hd_prefs", Context.MODE_PRIVATE).edit()
+            .putInt("res", resolutionScale)
+            .putBoolean("pgxp", enablePgxp)
+            .putBoolean("smooth", enableSmoothTex)
+            .putBoolean("widescreen", enableWidescreen)
+            .putBoolean("analog", enableAnalogPad)
+            .putBoolean("touch", showTouchControls)
+            .apply()
     }
 
     private fun buildMenuUi() {
@@ -110,7 +160,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val title = TextView(this).apply {
-            text = "PS1 HD Emulátor (Touch + DualShock 4)"
+            text = "PS1 HD Emulátor (Safe-Area + Touch + DS4)"
             textSize = 22f
             setTextColor(Color.WHITE)
             setPadding(0, 0, 0, 16)
@@ -139,12 +189,13 @@ class MainActivity : AppCompatActivity() {
         )
         val resSpinner = Spinner(this).apply {
             adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, resOptions)
-            setSelection(2)
+            setSelection(resolutionScale - 1)
             setBackgroundColor(Color.parseColor("#262B36"))
             onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
                 override fun onItemSelected(parent: AdapterView<*>?, view: View?, pos: Int, id: Long) {
                     (view as? TextView)?.setTextColor(Color.WHITE)
                     resolutionScale = pos + 1
+                    savePrefs()
                 }
                 override fun onNothingSelected(parent: AdapterView<*>?) {}
             }
@@ -157,12 +208,15 @@ class MainActivity : AppCompatActivity() {
                 isChecked = initial
                 setTextColor(Color.WHITE)
                 setPadding(12, 14, 12, 14)
-                setOnCheckedChangeListener { _, checked -> onChange(checked) }
+                setOnCheckedChangeListener { _, checked ->
+                    onChange(checked)
+                    savePrefs()
+                }
             }
             root.addView(cb)
         }
 
-        addToggle("Zobrazit dotykové ovládání na displeji (lze skrýt i ve hře)", showTouchControls) { showTouchControls = it }
+        addToggle("Zobrazit dotykové ovládání na displeji (respektuje výřezy a okraje)", showTouchControls) { showTouchControls = it }
         addToggle("PGXP korekce geometrie (odstraní třesení 3D polygonů)", enablePgxp) { enablePgxp = it }
         addToggle("Bilineární vyhlazování textur", enableSmoothTex) { enableSmoothTex = it }
         addToggle("Širokoúhlý režim 16:9 (Widescreen hack)", enableWidescreen) { enableWidescreen = it }
@@ -188,8 +242,8 @@ class MainActivity : AppCompatActivity() {
         root.addView(btnRow)
 
         val hint = TextView(this).apply {
-            text = "Ovládání: Hrát můžete přímo na dotykovém displeji (podporuje více prstů najednou i virtuální páčky) " +
-                   "nebo přes Bluetooth ovladač DualShock 4. Do menu se vrátíte tlačítkem MENU nahoře na displeji nebo stiskem L3 + R3."
+            text = "Obraz je automaticky vycentrován v bezpečné zóně displeje (letterbox/pillarbox), aby nikdy nepřetékal mimo obrazovku. " +
+                   "Do menu se vrátíte tlačítkem MENU nebo stiskem L3 + R3."
             textSize = 13f
             setTextColor(Color.GRAY)
             setPadding(0, 12, 0, 0)
@@ -344,11 +398,13 @@ class MainActivity : AppCompatActivity() {
 
     private fun launchEmulationSurface(gamePath: String) {
         val corePath = File(applicationInfo.nativeLibraryDir, "libswanstation.so").absolutePath
+        currentGamePath = gamePath
         resetAllInputs()
         isPlaying = true
         setImmersiveFullscreen(true)
 
         val surface = GLSurfaceView(this).apply {
+            preserveEGLContextOnPause = false
             setEGLContextClientVersion(3)
             setEGLConfigChooser(8, 8, 8, 8, 16, 8)
             isFocusable = true
@@ -383,13 +439,15 @@ class MainActivity : AppCompatActivity() {
             renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
         }
 
-        val touchOverlay = TouchGamepadOverlay(
+        val overlay = TouchGamepadOverlay(
             context = this,
             analogEnabled = enableAnalogPad,
             initiallyVisible = showTouchControls,
             onInputUpdate = { btns, lx, ly, rx, ry -> updateTouchState(btns, lx, ly, rx, ry) },
             onExitRequested = { exitGameToMenu() }
-        )
+        ).apply {
+            setSafeInsets(safeLeft, safeTop, safeRight, safeBottom)
+        }
 
         val container = FrameLayout(this).apply {
             val match = FrameLayout.LayoutParams(
@@ -397,13 +455,14 @@ class MainActivity : AppCompatActivity() {
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
             addView(surface, match)
-            addView(touchOverlay, FrameLayout.LayoutParams(
+            addView(overlay, FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
             ))
         }
 
         glView = surface
+        touchOverlay = overlay
         setContentView(container)
         surface.requestFocus()
     }
@@ -411,6 +470,7 @@ class MainActivity : AppCompatActivity() {
     private fun exitGameToMenu() {
         if (!isPlaying) return
         isPlaying = false
+        currentGamePath = null
         resetAllInputs()
         setImmersiveFullscreen(false)
 
@@ -424,8 +484,25 @@ class MainActivity : AppCompatActivity() {
             view.onPause()
         }
         glView = null
+        touchOverlay = null
         setContentView(menuLayout)
         updateBiosStatus()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        if (isPlaying) {
+            resetAllInputs()
+            glView?.onPause()
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (isPlaying) {
+            setImmersiveFullscreen(true)
+            glView?.onResume()
+        }
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
@@ -453,14 +530,14 @@ class MainActivity : AppCompatActivity() {
         }
 
         when (event.keyCode) {
-            KeyEvent.KEYCODE_BUTTON_A -> padButtons[0] = down       // Krizek (Cross)
-            KeyEvent.KEYCODE_BUTTON_B -> padButtons[8] = down       // Kolecko (Circle)
-            KeyEvent.KEYCODE_BUTTON_X -> padButtons[1] = down       // Ctverecek (Square)
-            KeyEvent.KEYCODE_BUTTON_Y -> padButtons[9] = down       // Trojuhelnik (Triangle)
-            KeyEvent.KEYCODE_BUTTON_SELECT -> padButtons[2] = down  // Share -> Select
-            KeyEvent.KEYCODE_BUTTON_START -> padButtons[3] = down   // Options -> Start
-            KeyEvent.KEYCODE_BUTTON_L1 -> padButtons[10] = down     // L1
-            KeyEvent.KEYCODE_BUTTON_R1 -> padButtons[11] = down     // R1
+            KeyEvent.KEYCODE_BUTTON_A -> padButtons[0] = down
+            KeyEvent.KEYCODE_BUTTON_B -> padButtons[8] = down
+            KeyEvent.KEYCODE_BUTTON_X -> padButtons[1] = down
+            KeyEvent.KEYCODE_BUTTON_Y -> padButtons[9] = down
+            KeyEvent.KEYCODE_BUTTON_SELECT -> padButtons[2] = down
+            KeyEvent.KEYCODE_BUTTON_START -> padButtons[3] = down
+            KeyEvent.KEYCODE_BUTTON_L1 -> padButtons[10] = down
+            KeyEvent.KEYCODE_BUTTON_R1 -> padButtons[11] = down
             KeyEvent.KEYCODE_BUTTON_L2 -> { l2Key = down; syncPadTriggers() }
             KeyEvent.KEYCODE_BUTTON_R2 -> { r2Key = down; syncPadTriggers() }
             KeyEvent.KEYCODE_BUTTON_THUMBL -> {
@@ -534,10 +611,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun syncPadDpad() {
-        padButtons[4] = dpadKey[0] || dpadHat[0] || dpadStick[0] // Nahoru
-        padButtons[5] = dpadKey[1] || dpadHat[1] || dpadStick[1] // Dolu
-        padButtons[6] = dpadKey[2] || dpadHat[2] || dpadStick[2] // Doleva
-        padButtons[7] = dpadKey[3] || dpadHat[3] || dpadStick[3] // Doprava
+        padButtons[4] = dpadKey[0] || dpadHat[0] || dpadStick[0]
+        padButtons[5] = dpadKey[1] || dpadHat[1] || dpadStick[1]
+        padButtons[6] = dpadKey[2] || dpadHat[2] || dpadStick[2]
+        padButtons[7] = dpadKey[3] || dpadHat[3] || dpadStick[3]
     }
 
     private fun syncPadTriggers() {
@@ -553,9 +630,6 @@ class MainActivity : AppCompatActivity() {
     }
 }
 
-/**
- * Polopruhledny vicedotykovy (multi-touch) PlayStation ovladac primo na displeji telefonu.
- */
 class TouchGamepadOverlay(
     context: Context,
     private val analogEnabled: Boolean,
@@ -567,7 +641,11 @@ class TouchGamepadOverlay(
     private var controlsVisible = initiallyVisible
     private val activeButtons = BooleanArray(16)
 
-    // Sledovani prstu na levem a pravem analogovem joysticku
+    private var padLeft = 28f
+    private var padTop = 28f
+    private var padRight = 28f
+    private var padBottom = 28f
+
     private var leftStickPointerId = -1
     private var rightStickPointerId = -1
     private var leftStickX = 0f
@@ -575,7 +653,6 @@ class TouchGamepadOverlay(
     private var rightStickX = 0f
     private var rightStickY = 0f
 
-    // Geometrie rozlozeni podle velikosti obrazovky
     private val rectL2 = RectF()
     private val rectL1 = RectF()
     private val rectR1 = RectF()
@@ -621,70 +698,78 @@ class TouchGamepadOverlay(
     private val triPath = Path()
     private val dpadArmRect = RectF()
 
+    fun setSafeInsets(left: Float, top: Float, right: Float, bottom: Float) {
+        padLeft = max(24f, left)
+        padTop = max(24f, top)
+        padRight = max(24f, right)
+        padBottom = max(24f, bottom)
+        if (width > 0 && height > 0) {
+            recomputeLayout(width, height)
+            invalidate()
+        }
+    }
+
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
-        val wf = w.toFloat()
-        val hf = h.toFloat()
-        val base = min(wf, hf)
+        recomputeLayout(w, h)
+    }
 
-        // Horni ramenni tlacitka L2, L1, R1, R2
-        val topY = hf * 0.035f
-        val shH = hf * 0.115f
-        val shW = base * 0.18f
-        val padEdge = base * 0.04f
-        val gap = base * 0.022f
+    private fun recomputeLayout(w: Int, h: Int) {
+        val safeW = max(200f, w.toFloat() - padLeft - padRight)
+        val safeH = max(200f, h.toFloat() - padTop - padBottom)
+        val base = min(safeW, safeH)
 
-        rectL2.set(padEdge, topY, padEdge + shW, topY + shH)
-        rectL1.set(padEdge + shW + gap, topY, padEdge + shW * 2f + gap, topY + shH)
+        val topY = padTop + safeH * 0.01f
+        val shH = safeH * 0.11f
+        val shW = min(base * 0.165f, safeW * 0.15f)
+        val gap = base * 0.018f
 
-        rectR2.set(wf - padEdge - shW, topY, wf - padEdge, topY + shH)
-        rectR1.set(wf - padEdge - shW * 2f - gap, topY, wf - padEdge - shW - gap, topY + shH)
+        rectL2.set(padLeft, topY, padLeft + shW, topY + shH)
+        rectL1.set(padLeft + shW + gap, topY, padLeft + shW * 2f + gap, topY + shH)
 
-        // Stredova horni lista: SELECT | MENU | DOTYK | START
-        val pillH = hf * 0.082f
-        val pillW = base * 0.145f
-        val pillGap = base * 0.016f
-        val centerX = wf * 0.5f
+        val rightEdge = w.toFloat() - padRight
+        rectR2.set(rightEdge - shW, topY, rightEdge, topY + shH)
+        rectR1.set(rightEdge - shW * 2f - gap, topY, rightEdge - shW - gap, topY + shH)
+
+        val pillH = safeH * 0.08f
+        val pillW = min(base * 0.135f, safeW * 0.12f)
+        val pillGap = base * 0.012f
+        val centerX = padLeft + safeW * 0.5f
 
         rectMenu.set(centerX - pillW - pillGap * 0.5f, topY, centerX - pillGap * 0.5f, topY + pillH)
         rectToggle.set(centerX + pillGap * 0.5f, topY, centerX + pillW + pillGap * 0.5f, topY + pillH)
         rectSelect.set(rectMenu.left - pillW - pillGap, topY, rectMenu.left - pillGap, topY + pillH)
         rectStart.set(rectToggle.right + pillGap, topY, rectToggle.right + pillW + pillGap, topY + pillH)
 
-        // D-Pad vlevo a akcni PS1 tlacitka vpravo (kotveno od okraju pro pohodlny dosah palcu)
-        dpadCx = base * 0.22f
-        dpadCy = hf * 0.52f
-        dpadRadius = base * 0.165f
+        dpadRadius = base * 0.155f
+        dpadCx = padLeft + dpadRadius + gap
+        dpadCy = padTop + safeH * 0.48f
 
-        abCx = wf - base * 0.22f
-        abCy = hf * 0.52f
-        abOffset = base * 0.12f
-        faceBtnRadius = base * 0.068f
+        faceBtnRadius = base * 0.064f
+        abOffset = base * 0.115f
+        abCx = rightEdge - abOffset - faceBtnRadius
+        abCy = padTop + safeH * 0.48f
 
-        // Virtualni analogove packy dole blize ke stredu
-        stickRadius = base * 0.115f
-        laCx = base * 0.44f
-        laCy = hf * 0.79f
-        raCx = wf - base * 0.44f
-        raCy = hf * 0.79f
+        stickRadius = base * 0.105f
+        laCx = min(padLeft + safeW * 0.42f, dpadCx + dpadRadius + stickRadius * 0.85f)
+        laCy = padTop + safeH - stickRadius - safeH * 0.03f
+        raCx = max(rightEdge - safeW * 0.42f, abCx - abOffset - faceBtnRadius - stickRadius * 0.85f)
+        raCy = laCy
 
-        // Mala tlacitka L3 a R3 v analogovem rezimu
-        val l3W = base * 0.10f
-        val l3H = hf * 0.075f
-        rectL3.set(laCx + stickRadius + gap, hf * 0.85f, laCx + stickRadius + gap + l3W, hf * 0.85f + l3H)
-        rectR3.set(raCx - stickRadius - gap - l3W, hf * 0.85f, raCx - stickRadius - gap, hf * 0.85f + l3H)
+        val l3W = base * 0.095f
+        val l3H = safeH * 0.075f
+        rectL3.set(laCx + stickRadius + gap, raCy - l3H * 0.5f, laCx + stickRadius + gap + l3W, raCy + l3H * 0.5f)
+        rectR3.set(raCx - stickRadius - gap - l3W, raCy - l3H * 0.5f, raCx - stickRadius - gap, raCy + l3H * 0.5f)
     }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
 
-        // Horni tlacitka MENU a DOTYK kreslime vzdy (aby slo ovladani kdykoliv znovu zapnout)
         drawRectButton(canvas, rectMenu, "MENU", false, smallText = true)
         drawRectButton(canvas, rectToggle, if (controlsVisible) "SKRÝT" else "DOTYK", !controlsVisible, smallText = true)
 
         if (!controlsVisible) return
 
-        // Select, Start a ramenni tlacitka L1/L2/R1/R2
         drawRectButton(canvas, rectSelect, "SELECT", activeButtons[2], smallText = true)
         drawRectButton(canvas, rectStart, "START", activeButtons[3], smallText = true)
         drawRectButton(canvas, rectL2, "L2", activeButtons[12], smallText = false)
@@ -692,19 +777,15 @@ class TouchGamepadOverlay(
         drawRectButton(canvas, rectR1, "R1", activeButtons[11], smallText = false)
         drawRectButton(canvas, rectR2, "R2", activeButtons[13], smallText = false)
 
-        // 8-smerovy D-Pad
         drawDpad(canvas)
 
-        // 4 akcni tlacitka PlayStation: Trojuhelnik (9), Kolecko (8), Krizek (0), Ctverecek (1)
-        drawFaceButton(canvas, abCx, abCy - abOffset, 9, Color.rgb(64, 224, 160))   // Trojuhelnik
-        drawFaceButton(canvas, abCx + abOffset, abCy, 8, Color.rgb(255, 105, 105)) // Kolecko
-        drawFaceButton(canvas, abCx, abCy + abOffset, 0, Color.rgb(105, 180, 255)) // Krizek
-        drawFaceButton(canvas, abCx - abOffset, abCy, 1, Color.rgb(245, 135, 220)) // Ctverecek
+        drawFaceButton(canvas, abCx, abCy - abOffset, 9, Color.rgb(64, 224, 160))
+        drawFaceButton(canvas, abCx + abOffset, abCy, 8, Color.rgb(255, 105, 105))
+        drawFaceButton(canvas, abCx, abCy + abOffset, 0, Color.rgb(105, 180, 255))
+        drawFaceButton(canvas, abCx - abOffset, abCy, 1, Color.rgb(245, 135, 220))
 
-        // Leva analogova packa je k dispozici vzdy (v digitalnim rezimu ovlada kříž)
         drawAnalogStick(canvas, laCx, laCy, leftStickX, leftStickY, leftStickPointerId != -1)
 
-        // Prava analogova packa a L3/R3 v rezimu DualShock
         if (analogEnabled) {
             drawAnalogStick(canvas, raCx, raCy, rightStickX, rightStickY, rightStickPointerId != -1)
             drawRectButton(canvas, rectL3, "L3", activeButtons[14], smallText = true)
@@ -725,7 +806,6 @@ class TouchGamepadOverlay(
     }
 
     private fun drawDpad(canvas: Canvas) {
-        // Jemny podkladovy kruh pro snadne trefeni diagonal
         fillPaint.color = Color.argb(45, 15, 18, 26)
         canvas.drawCircle(dpadCx, dpadCy, dpadRadius, fillPaint)
 
@@ -742,7 +822,6 @@ class TouchGamepadOverlay(
             canvas.drawRoundRect(dpadArmRect, r, r, strokePaint)
         }
 
-        // Nahoru (4), Dolu (5), Doleva (6), Doprava (7)
         drawArm(dpadCx - armThick * 0.5f, dpadCy - armLen, dpadCx + armThick * 0.5f, dpadCy - gap, activeButtons[4])
         drawArm(dpadCx - armThick * 0.5f, dpadCy + gap, dpadCx + armThick * 0.5f, dpadCy + armLen, activeButtons[5])
         drawArm(dpadCx - armLen, dpadCy - armThick * 0.5f, dpadCx - gap, dpadCy + armThick * 0.5f, activeButtons[6])
@@ -760,7 +839,7 @@ class TouchGamepadOverlay(
         symbolPaint.color = strokePaint.color
         val s = faceBtnRadius * 0.42f
         when (btnId) {
-            9 -> { // Trojuhelnik
+            9 -> {
                 triPath.reset()
                 triPath.moveTo(cx, cy - s)
                 triPath.lineTo(cx - s * 0.95f, cy + s * 0.78f)
@@ -768,15 +847,13 @@ class TouchGamepadOverlay(
                 triPath.close()
                 canvas.drawPath(triPath, symbolPaint)
             }
-            8 -> { // Kolecko
-                canvas.drawCircle(cx, cy, s * 0.88f, symbolPaint)
-            }
-            0 -> { // Krizek
+            8 -> canvas.drawCircle(cx, cy, s * 0.88f, symbolPaint)
+            0 -> {
                 val k = s * 0.78f
                 canvas.drawLine(cx - k, cy - k, cx + k, cy + k, symbolPaint)
                 canvas.drawLine(cx + k, cy - k, cx - k, cy + k, symbolPaint)
             }
-            1 -> { // Ctverecek
+            1 -> {
                 val q = s * 0.78f
                 canvas.drawRect(cx - q, cy - q, cx + q, cy + q, symbolPaint)
             }
@@ -805,7 +882,6 @@ class TouchGamepadOverlay(
             val py = event.getY(actionIdx)
             val pid = event.getPointerId(actionIdx)
 
-            // Horni tlacitka MENU a SKRYT/DOTYK reaguji na klepnuti okamzite
             if (rectMenu.contains(px, py)) {
                 performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
                 releaseAllTouchInputs()
@@ -858,7 +934,6 @@ class TouchGamepadOverlay(
             val px = event.getX(i)
             val py = event.getY(i)
 
-            // 1. Sledovani prstu na levem joysticku
             if (pid == leftStickPointerId) {
                 val dx = px - laCx
                 val dy = py - laCy
@@ -869,7 +944,6 @@ class TouchGamepadOverlay(
                     nextLx = (dx / dist) * clamped
                     nextLy = (dy / dist) * clamped
                 }
-                // V digitalnim rezimu (napr. Crash Bandicoot 1) leva packa automaticky spousti smerovy kriz
                 if (!analogEnabled) {
                     if (nextLy < -0.35f) nextButtons[4] = true
                     if (nextLy > 0.35f) nextButtons[5] = true
@@ -881,7 +955,6 @@ class TouchGamepadOverlay(
                 continue
             }
 
-            // 2. Sledovani prstu na pravem joysticku
             if (analogEnabled && pid == rightStickPointerId) {
                 val dx = px - raCx
                 val dy = py - raCy
@@ -895,21 +968,19 @@ class TouchGamepadOverlay(
                 continue
             }
 
-            // 3. 8-smerovy D-Pad
             val dpadDx = px - dpadCx
             val dpadDy = py - dpadCy
             val dpadDist = hypot(dpadDx, dpadDy)
             if (dpadDist <= dpadRadius * 1.18f && dpadDist >= dpadRadius * 0.20f) {
                 val nx = dpadDx / dpadDist
                 val ny = dpadDy / dpadDist
-                if (ny < -0.38f) nextButtons[4] = true // Nahoru
-                if (ny > 0.38f) nextButtons[5] = true  // Dolu
-                if (nx < -0.38f) nextButtons[6] = true // Doleva
-                if (nx > 0.38f) nextButtons[7] = true  // Doprava
+                if (ny < -0.38f) nextButtons[4] = true
+                if (ny > 0.38f) nextButtons[5] = true
+                if (nx < -0.38f) nextButtons[6] = true
+                if (nx > 0.38f) nextButtons[7] = true
                 continue
             }
 
-            // 4. Akcni tlacitka (mirne rozsireny dosah 1.22x dovoluje stisknout 2 sousedni tlacitka jednim palcem)
             val hitR = faceBtnRadius * 1.22f
             var hitFace = false
             if (hypot(px - abCx, py - (abCy - abOffset)) <= hitR) { nextButtons[9] = true; hitFace = true }
@@ -918,7 +989,6 @@ class TouchGamepadOverlay(
             if (hypot(px - (abCx - abOffset), py - abCy) <= hitR) { nextButtons[1] = true; hitFace = true }
             if (hitFace) continue
 
-            // 5. Ramenni a systemova tlacitka
             if (rectL1.contains(px, py)) nextButtons[10] = true
             else if (rectL2.contains(px, py)) nextButtons[12] = true
             else if (rectR1.contains(px, py)) nextButtons[11] = true
@@ -929,7 +999,6 @@ class TouchGamepadOverlay(
             else if (analogEnabled && rectR3.contains(px, py)) nextButtons[15] = true
         }
 
-        // Jemna hapticka odezva pri novem stisku libovolneho tlacitka
         var newlyPressed = false
         for (b in 0..15) {
             if (nextButtons[b] && !activeButtons[b]) newlyPressed = true
