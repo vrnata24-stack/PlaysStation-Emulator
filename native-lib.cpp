@@ -114,6 +114,11 @@ static bool g_vars_dirty = false;
 static bool g_widescreen = false;
 static float g_core_aspect = 4.0f / 3.0f;
 
+// Rucni kalibrace zobrazeni
+static float g_offset_x = 0.0f;
+static float g_offset_y = 0.0f;
+static float g_zoom = 1.0f;
+
 static enum retro_pixel_format g_pixel_format = RETRO_PIXEL_FORMAT_RGB565;
 static bool g_use_hw_render = false;
 static struct retro_hw_render_callback g_hw_render = {};
@@ -165,7 +170,6 @@ static retro_proc_address_t hw_get_proc_address(const char *sym) {
 
 static void ensure_hw_fbo(unsigned req_w, unsigned req_h) {
     if (req_w == 0 || req_h == 0) return;
-    // Bezpecny strop pro mobilni GPU
     if (req_w > 4096) req_w = 4096;
     if (req_h > 4096) req_h = 4096;
 
@@ -447,16 +451,18 @@ static void start_audio(int32_t sample_rate) {
 }
 
 static void draw_current_frame() {
+    int sw = (g_screen_w > 0) ? g_screen_w : 1280;
+    int sh = (g_screen_h > 0) ? g_screen_h : 720;
+
+    // Pojistka: vzdy vychozi framebuffer, vypnuty scissor a cisty viewport
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glDisable(GL_SCISSOR_TEST);
+    glScissor(0, 0, sw, sh);
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_STENCIL_TEST);
     glDisable(GL_BLEND);
     glDisable(GL_CULL_FACE);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-
-    int sw = (g_screen_w > 0) ? g_screen_w : 1280;
-    int sh = (g_screen_h > 0) ? g_screen_h : 720;
 
     glViewport(0, 0, sw, sh);
     glClearColor(0.03f, 0.04f, 0.06f, 1.0f);
@@ -475,10 +481,32 @@ static void draw_current_frame() {
     } else {
         vp_h = (int)std::round((float)sw / target_aspect);
     }
+
+    float z = g_zoom;
+    if (z < 0.5f) z = 0.5f;
+    if (z > 1.35f) z = 1.35f;
+    vp_w = (int)std::round((float)vp_w * z);
+    vp_h = (int)std::round((float)vp_h * z);
+
     if (vp_w > sw) vp_w = sw;
     if (vp_h > sh) vp_h = sh;
-    int vp_x = (sw - vp_w) / 2;
-    int vp_y = (sh - vp_h) / 2;
+    if (vp_w < 1) vp_w = 1;
+    if (vp_h < 1) vp_h = 1;
+
+    float ox = g_offset_x;
+    float oy = g_offset_y;
+    if (ox < -0.5f) ox = -0.5f;
+    if (ox > 0.5f) ox = 0.5f;
+    if (oy < -0.5f) oy = -0.5f;
+    if (oy > 0.5f) oy = 0.5f;
+
+    int vp_x = (sw - vp_w) / 2 + (int)std::round(ox * (float)sw);
+    int vp_y = (sh - vp_h) / 2 + (int)std::round(oy * (float)sh);
+    if (vp_x < 0) vp_x = 0;
+    if (vp_y < 0) vp_y = 0;
+    if (vp_x + vp_w > sw) vp_x = sw - vp_w;
+    if (vp_y + vp_h > sh) vp_y = sh - vp_h;
+
     glViewport(vp_x, vp_y, vp_w, vp_h);
 
     glUseProgram(g_blit_prog);
@@ -608,12 +636,22 @@ JNIEXPORT void JNICALL
 Java_com_example_ps1hd_NativeEmulator_onSurfaceChangedNative(JNIEnv *, jobject, jint w, jint h) {
     g_screen_w = (w > 0) ? w : 1280;
     g_screen_h = (h > 0) ? h : 720;
+    glDisable(GL_SCISSOR_TEST);
     glViewport(0, 0, g_screen_w, g_screen_h);
+}
+
+JNIEXPORT void JNICALL
+Java_com_example_ps1hd_NativeEmulator_setDisplayAdjust(JNIEnv *, jobject, jfloat offsetX, jfloat offsetY, jfloat zoom) {
+    g_offset_x = offsetX;
+    g_offset_y = offsetY;
+    g_zoom = zoom;
 }
 
 JNIEXPORT void JNICALL
 Java_com_example_ps1hd_NativeEmulator_stepFrame(JNIEnv *, jobject) {
     if (!g_game_loaded || !p_retro_run) {
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glDisable(GL_SCISSOR_TEST);
         glViewport(0, 0, g_screen_w, g_screen_h);
         glClearColor(0.03f, 0.04f, 0.06f, 1.0f);
         glClear(GL_COLOR_BUFFER_BIT);
